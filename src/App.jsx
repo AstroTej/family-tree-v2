@@ -478,8 +478,8 @@ export default function App() {
   const [focusId, setFocusId] = useState('p_tejas');
   const [selectedId, setSelectedId] = useState(null);
   const [searchQuery, setSearchQuery] = useState('');
-  const [relA, setRelA] = useState('p_tejas');
-  const [relB, setRelB] = useState('p_priyadarshini');
+  const [relA, setRelA] = useState('');
+  const [relB, setRelB] = useState('');
   const [showHistory, setShowHistory] = useState(false);
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [editModal, setEditModal] = useState(null);
