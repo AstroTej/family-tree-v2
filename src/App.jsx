@@ -1321,118 +1321,164 @@ export default function App() {
 // --- Pictorial Hierarchy for How Related? ---
 function RelationshipDiagram({ relResult, pMap, getSpouse, onSelect }) {
   const { path, label } = relResult;
-  const nodes = [];
-  let depth = 0;
+
+  // 1. Assign strict generation (row) and horizontal column (col) to every node
+  const rawNodes = [];
+  let gen = 0;
+  let col = 0;
+  let prevDir = null; // 'up' | 'down'
+
   path.forEach((step, idx) => {
     if (idx > 0) {
-      if (step.rel === 'parent') depth -= 1;
-      else if (step.rel === 'child') depth += 1;
+      if (step.rel === 'parent') {
+        gen -= 1;
+        if (prevDir === 'down') col += 1;
+        prevDir = 'up';
+      } else if (step.rel === 'child') {
+        gen += 1;
+        if (prevDir === 'up') col += 1;
+        prevDir = 'down';
+      } else if (step.rel === 'spouse') {
+        col += 1;
+        prevDir = null;
+      }
     }
-    nodes.push({ id: step.id, rel: step.rel, depth, idx });
+    rawNodes.push({ id: step.id, rel: step.rel, gen, col, idx });
   });
 
-  const minDepth = Math.min(...nodes.map((n) => n.depth));
-  const peakIdx = nodes.findIndex((n) => n.depth === minDepth);
-  const peakNode = nodes[peakIdx];
-  const peakPerson = pMap[peakNode.id];
-  const peakSpouse = getSpouse(peakNode.id)?.spouse;
+  // 2. Normalize generations so oldest ancestor is always Row 0 (top)
+  const minGen = Math.min(...rawNodes.map((n) => n.gen));
+  const nodes = rawNodes.map((n) => ({ ...n, row: n.gen - minGen }));
 
-  const leftBranch = nodes.slice(0, peakIdx).reverse();
-  const rightBranch = nodes.slice(peakIdx + 1);
-  const isDirectLine = leftBranch.length === 0 || rightBranch.length === 0;
+  // Avoid any cell collision (same row & col) by nudging column right
+  const occupied = new Set();
+  nodes.forEach((n) => {
+    while (occupied.has(`${n.row},${n.col}`)) n.col += 1;
+    occupied.add(`${n.row},${n.col}`);
+  });
 
-  const NodeBox = ({ person, badge, highlight }) => {
-    if (!person) return null;
-    return (
-      <button
-        type="button"
-        onClick={() => onSelect(person.id)}
-        className={`w-full max-w-[210px] text-left px-3 py-2 rounded-xl border transition shadow-sm hover:shadow ${
-          highlight === 'peak'
-            ? 'bg-amber-50 border-amber-300 text-amber-950'
-            : highlight === 'end'
-            ? 'bg-teal-600 border-teal-700 text-white'
-            : 'bg-white border-stone-200 text-stone-800 hover:border-teal-400'
-        }`}
-      >
-        <div className="font-semibold text-xs truncate">{fullName(person)}</div>
-        {badge && (
-          <div className={`text-[10px] mt-0.5 ${highlight === 'end' ? 'text-teal-100' : 'text-stone-500'}`}>
-            {badge}
-          </div>
-        )}
-      </button>
-    );
-  };
+  const maxRow = Math.max(...nodes.map((n) => n.row));
+  const maxCol = Math.max(...nodes.map((n) => n.col));
+
+  // Layout geometry (px)
+  const CARD_W = 168;
+  const CARD_H = 62;
+  const GAP_X = 44;
+  const GAP_Y = 48;
+  const PAD_X = 24;
+  const PAD_Y = 20;
+
+  const getPos = (n) => ({
+    x: PAD_X + n.col * (CARD_W + GAP_X),
+    y: PAD_Y + n.row * (CARD_H + GAP_Y),
+  });
+
+  const totalW = PAD_X * 2 + (maxCol + 1) * CARD_W + maxCol * GAP_X;
+  const totalH = PAD_Y * 2 + (maxRow + 1) * CARD_H + maxRow * GAP_Y;
 
   return (
-    <div className="p-5 rounded-2xl bg-stone-50 border border-stone-200 space-y-5">
+    <div className="p-4 sm:p-5 rounded-2xl bg-stone-50 border border-stone-200 space-y-4">
       <div className="text-center">
-        <span className="inline-block px-3 py-1 rounded-full bg-teal-100 text-teal-900 font-bold text-sm">{label}</span>
-      </div>
-      <div className="flex flex-col items-center">
-        <div className="text-[10px] uppercase tracking-wider font-semibold text-amber-700 mb-1">
-          {isDirectLine ? 'Oldest in Line' : 'Common Ancestor'}
-        </div>
-        <div className="flex flex-wrap justify-center items-center gap-2">
-          <NodeBox
-            person={peakPerson}
-            badge={peakIdx === 0 ? 'Person A' : peakIdx === nodes.length - 1 ? 'Person B' : 'Shared Ancestor'}
-            highlight={peakIdx === 0 || peakIdx === nodes.length - 1 ? 'end' : 'peak'}
-          />
-          {!isDirectLine && peakSpouse && !nodes.some((n) => n.id === peakSpouse.id) && (
-            <>
-              <Heart className="w-3.5 h-3.5 text-rose-400 fill-rose-400 shrink-0" />
-              <NodeBox person={peakSpouse} badge="Spouse" highlight="peak" />
-            </>
-          )}
-        </div>
+        <span className="inline-block px-3 py-1 rounded-full bg-teal-100 text-teal-900 font-bold text-sm">
+          {label}
+        </span>
+        <p className="text-[11px] text-stone-500 mt-1">
+          Top = Oldest Generation · Bottom = Youngest Generation · Click any card to focus
+        </p>
       </div>
 
-      {isDirectLine ? (
-        <div className="flex flex-col items-center gap-2">
-          {(leftBranch.length ? leftBranch : rightBranch).map((n) => (
-            <React.Fragment key={n.id}>
-              <div className="w-px h-4 bg-stone-300" />
-              <NodeBox
-                person={pMap[n.id]}
-                badge={n.idx === 0 ? 'Person A' : n.idx === nodes.length - 1 ? 'Person B' : n.rel === 'spouse' ? 'Spouse' : 'Descendant'}
-                highlight={n.idx === 0 || n.idx === nodes.length - 1 ? 'end' : 'mid'}
-              />
-            </React.Fragment>
+      <div className="overflow-x-auto pb-2">
+        <div className="relative mx-auto" style={{ width: totalW, height: totalH }}>
+          {/* Generation row guide lines */}
+          {Array.from({ length: maxRow + 1 }).map((_, r) => (
+            <div
+              key={r}
+              style={{ top: PAD_Y + r * (CARD_H + GAP_Y) + CARD_H / 2 }}
+              className="absolute left-0 right-0 border-t border-dashed border-stone-200 pointer-events-none"
+            />
           ))}
+
+          {/* SVG Connectors */}
+          <svg
+            width={totalW}
+            height={totalH}
+            className="absolute inset-0 pointer-events-none"
+          >
+            {nodes.slice(1).map((curr, i) => {
+              const prev = nodes[i];
+              const p1 = getPos(prev);
+              const p2 = getPos(curr);
+              const x1 = p1.x + CARD_W / 2;
+              const y1 = p1.y + CARD_H / 2;
+              const x2 = p2.x + CARD_W / 2;
+              const y2 = p2.y + CARD_H / 2;
+
+              if (curr.rel === 'spouse') {
+                return (
+                  <g key={curr.idx}>
+                    <line x1={x1} y1={y1} x2={x2} y2={y2} stroke="#fb7185" strokeWidth="2.5" strokeDasharray="4 3" />
+                    <circle cx={(x1 + x2) / 2} cy={(y1 + y2) / 2} r="9" fill="#fff1f2" stroke="#fb7185" strokeWidth="1.5" />
+                    <text x={(x1 + x2) / 2} y={(y1 + y2) / 2 + 3.5} textAnchor="middle" fontSize="10" fill="#e11d48">♥</text>
+                  </g>
+                );
+              }
+
+              // Orthogonal elbow connector between generations
+              const midY = (y1 + y2) / 2;
+              return (
+                <path
+                  key={curr.idx}
+                  d={`M ${x1} ${y1} L ${x1} ${midY} L ${x2} ${midY} L ${x2} ${y2}`}
+                  fill="none"
+                  stroke="#0d9488"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              );
+            })}
+          </svg>
+
+          {/* Person Cards */}
+          {nodes.map((n) => {
+            const person = pMap[n.id];
+            if (!person) return null;
+            const { x, y } = getPos(n);
+            const isStart = n.idx === 0;
+            const isEnd = n.idx === nodes.length - 1;
+            const isPeak = n.row === 0 && !isStart && !isEnd;
+
+            const badge = isStart
+              ? 'Person A'
+              : isEnd
+              ? 'Person B'
+              : isPeak
+              ? 'Common Ancestor'
+              : `Gen ${n.row + 1}`;
+
+            return (
+              <button
+                key={n.idx}
+                type="button"
+                onClick={() => onSelect(person.id)}
+                style={{ left: x, top: y, width: CARD_W, height: CARD_H }}
+                className={`absolute text-left px-3 py-2 rounded-xl border transition shadow-sm hover:shadow-md flex flex-col justify-center ${
+                  isStart || isEnd
+                    ? 'bg-teal-600 border-teal-700 text-white'
+                    : isPeak
+                    ? 'bg-amber-50 border-amber-300 text-amber-950'
+                    : 'bg-white border-stone-200 text-stone-800 hover:border-teal-400'
+                }`}
+              >
+                <div className="font-semibold text-xs truncate">{fullName(person)}</div>
+                <div className={`text-[10px] mt-0.5 truncate ${isStart || isEnd ? 'text-teal-100' : 'text-stone-500'}`}>
+                  {badge}
+                </div>
+              </button>
+            );
+          })}
         </div>
-      ) : (
-        <div className="relative pt-4">
-          <div className="hidden sm:block absolute top-0 left-1/4 right-1/4 h-4 border-t-2 border-l-2 border-r-2 border-stone-300 rounded-t-xl" />
-          <div className="grid grid-cols-2 gap-4 sm:gap-8">
-            <div className="flex flex-col items-center gap-2">
-              {leftBranch.map((n, i) => (
-                <React.Fragment key={n.id}>
-                  {i > 0 && <div className="w-px h-4 bg-stone-300" />}
-                  <NodeBox
-                    person={pMap[n.id]}
-                    badge={n.idx === 0 ? 'Person A' : n.rel === 'spouse' ? 'Spouse' : `Gen +${i + 1}`}
-                    highlight={n.idx === 0 ? 'end' : 'mid'}
-                  />
-                </React.Fragment>
-              ))}
-            </div>
-            <div className="flex flex-col items-center gap-2">
-              {rightBranch.map((n, i) => (
-                <React.Fragment key={n.id}>
-                  {i > 0 && <div className="w-px h-4 bg-stone-300" />}
-                  <NodeBox
-                    person={pMap[n.id]}
-                    badge={n.idx === nodes.length - 1 ? 'Person B' : n.rel === 'spouse' ? 'Spouse' : `Gen +${i + 1}`}
-                    highlight={n.idx === nodes.length - 1 ? 'end' : 'mid'}
-                  />
-                </React.Fragment>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
+      </div>
     </div>
   );
 }
