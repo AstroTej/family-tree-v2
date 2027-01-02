@@ -280,6 +280,7 @@ function SearchableSelect({ options, value, onChange, placeholder = 'Search...',
 }
 
 // --- Relationship Path Finder (BFS) ---
+// --- Relationship Path Finder (BFS) ---
 function findRelationshipPath(persons, unions, startId, endId) {
   if (!startId || !endId || startId === endId) return null;
   const pMap = Object.fromEntries(persons.map((p) => [p.id, p]));
@@ -315,8 +316,7 @@ function findRelationshipPath(persons, unions, startId, endId) {
     const path = queue.shift();
     const curr = path[path.length - 1].id;
     if (curr === endId) {
-      const steps = path.slice(1).map((s) => s.rel);
-      return { path, label: describePath(steps, pMap[endId]?.gender) };
+      return { path, label: describePath(path, pMap) };
     }
     for (const edge of adj[curr] || []) {
       if (!visited.has(edge.to)) {
@@ -328,19 +328,124 @@ function findRelationshipPath(persons, unions, startId, endId) {
   return null;
 }
 
-function describePath(steps, targetGender) {
+function describePath(path, pMap) {
+  const steps = path.slice(1).map((s) => s.rel);
   const key = steps.join('>');
-  const map = {
-    spouse: targetGender === 'F' ? 'Wife (बायको)' : 'Husband (नवरा)',
-    parent: targetGender === 'F' ? 'Mother (आई)' : 'Father (वडील)',
-    child: targetGender === 'F' ? 'Daughter (मुलगी)' : 'Son (मुलगा)',
-    'parent>parent': targetGender === 'F' ? 'Grandmother (आजी)' : 'Grandfather (आजोबा)',
-    'child>child': targetGender === 'F' ? 'Granddaughter (नात)' : 'Grandson (नातू)',
-    'parent>child': targetGender === 'F' ? 'Sister (बहीण)' : 'Brother (भाऊ)',
-    'parent>parent>child': targetGender === 'F' ? 'Aunt (आत्या / मावशी)' : 'Uncle (काका / मामा)',
-    'parent>parent>child>child': targetGender === 'F' ? 'Cousin Sister (चुलत/मामे/आते बहीण)' : 'Cousin Brother (चुलत/मामे/आते भाऊ)',
-  };
-  return map[key] || `${steps.length}-step relative (${steps.join(' → ')})`;
+  const start = pMap[path[0].id];
+  const target = pMap[path[path.length - 1].id];
+  const gStart = start?.gender || 'M';
+  const gTarget = target?.gender || 'M';
+  const gAt = (idx) => pMap[path[idx]?.id]?.gender || 'M';
+  const isF = gTarget === 'F';
+
+  // --- 1-step ---
+  if (key === 'spouse') return isF ? 'Wife (बायको)' : 'Husband (नवरा)';
+  if (key === 'parent') return isF ? 'Mother (आई)' : 'Father (वडील)';
+  if (key === 'child') return isF ? 'Daughter (मुलगी)' : 'Son (मुलगा)';
+
+  // --- 2-step ---
+  if (key === 'parent>parent') {
+    const viaMother = gAt(1) === 'F';
+    if (viaMother) return isF ? 'Maternal Grandmother (आजी · आजोळची)' : 'Maternal Grandfather (आजोबा · आजोळचे)';
+    return isF ? 'Paternal Grandmother (आजी · वडिलांची आई)' : 'Paternal Grandfather (आजोबा · वडिलांचे वडील)';
+  }
+  if (key === 'child>child') return isF ? 'Granddaughter (नात)' : 'Grandson (नातू)';
+  if (key === 'parent>child') return isF ? 'Sister (बहीण)' : 'Brother (भाऊ)';
+  if (key === 'spouse>parent') return isF ? 'Mother-in-law (सासू)' : 'Father-in-law (सासरे)';
+  if (key === 'child>spouse') return isF ? 'Daughter-in-law (सून)' : 'Son-in-law (जावई)';
+
+  // --- 3-step ---
+  if (key === 'parent>parent>parent') return isF ? 'Great-Grandmother (पणजी)' : 'Great-Grandfather (पणजोबा)';
+  if (key === 'child>child>child') return isF ? 'Great-Granddaughter (पणती)' : 'Great-Grandson (पणतू)';
+
+  // Uncles & Aunts (Exact Marathi lineage)
+  if (key === 'parent>parent>child') {
+    const viaMother = gAt(1) === 'F';
+    if (viaMother) return isF ? 'Maternal Aunt (मावशी)' : 'Maternal Uncle (मामा)';
+    return isF ? 'Paternal Aunt (आत्या)' : 'Paternal Uncle (काका)';
+  }
+
+  // Nephews & Nieces
+  if (key === 'parent>child>child') {
+    const viaSister = gAt(2) === 'F';
+    if (viaSister) return isF ? "Sister's Daughter (भाची)" : "Sister's Son (भाचा)";
+    return isF ? "Brother's Daughter (पुतणी)" : "Brother's Son (पुतण्या)";
+  }
+
+  // Sibling's spouse
+  if (key === 'parent>child>spouse') {
+    return isF ? "Brother's Wife (वहिनी)" : "Sister's Husband (मेहुणे / भावोजी)";
+  }
+
+  // Spouse's sibling
+  if (key === 'spouse>parent>child') {
+    if (gStart === 'F') return isF ? "Husband's Sister (नणंद)" : "Husband's Brother (दीर)";
+    return isF ? "Wife's Sister (मेहुणी)" : "Wife's Brother (मेहुणा)";
+  }
+
+  // --- 4-step ---
+  // First Cousins (Exact चुलत / आते / मामे / मावस)
+  if (key === 'parent>parent>child>child') {
+    const parentIsMother = gAt(1) === 'F';
+    const auntUncleIsFemale = gAt(3) === 'F';
+    if (!parentIsMother && !auntUncleIsFemale) {
+      return isF ? 'Paternal Cousin Sister (चुलत बहीण)' : 'Paternal Cousin Brother (चुलत भाऊ)';
+    }
+    if (!parentIsMother && auntUncleIsFemale) {
+      return isF ? 'Paternal Cousin Sister (आतेबहीण)' : 'Paternal Cousin Brother (आतेभाऊ)';
+    }
+    if (parentIsMother && !auntUncleIsFemale) {
+      return isF ? 'Maternal Cousin Sister (मामेबहीण)' : 'Maternal Cousin Brother (मामेभाऊ)';
+    }
+    return isF ? 'Maternal Cousin Sister (मावसबहीण)' : 'Maternal Cousin Brother (मावसभाऊ)';
+  }
+
+  // Uncle/Aunt's Spouse (काकू / मामी / आत्याचे पती / मावशीचे पती)
+  if (key === 'parent>parent>child>spouse') {
+    const parentIsMother = gAt(1) === 'F';
+    const auntUncleIsFemale = gAt(3) === 'F';
+    if (!parentIsMother && !auntUncleIsFemale) return 'Paternal Aunt (काकू)';
+    if (!parentIsMother && auntUncleIsFemale) return 'Uncle (आत्याचे पती)';
+    if (parentIsMother && !auntUncleIsFemale) return 'Maternal Aunt (मामी)';
+    return 'Uncle (मावशीचे पती / काका)';
+  }
+
+  // --- Distant / Extended Relatives (Marathi-friendly summary) ---
+  const upCount = steps.filter((s) => s === 'parent').length;
+  const downCount = steps.filter((s) => s === 'child').length;
+  const spouseCount = steps.filter((s) => s === 'spouse').length;
+  const genDiff = upCount - downCount; // >0 means target is older generation
+
+  // Pure bloodline distant cousins (no spouse hops)
+  if (spouseCount === 0 && upCount >= 2 && downCount >= 2) {
+    const side = gAt(1) === 'F' ? 'आजोळच्या बाजूचे' : 'वडिलांच्या बाजूचे';
+    if (upCount === 3 && downCount === 3) {
+      return isF ? `Second Cousin Sister (दुरची चुलत बहीण · ${side})` : `Second Cousin Brother (दुरचा चुलत भाऊ · ${side})`;
+    }
+    if (genDiff === 0) {
+      return isF ? `Distant Cousin Sister (दुरची बहीण · ${side})` : `Distant Cousin Brother (दुरचा भाऊ · ${side})`;
+    }
+    if (genDiff > 0) {
+      return `Distant Elder Relative (${side} · ${genDiff} पिढी वर)`;
+    }
+    return `Distant Younger Relative (${side} · ${Math.abs(genDiff)} पिढी खाली)`;
+  }
+
+  // Extended / In-law distant relatives
+  let sideLabel = 'नातेवाईक';
+  if (steps[0] === 'spouse') sideLabel = 'सासरच्या बाजूचे नातेवाईक';
+  else if (steps[0] === 'parent') sideLabel = gAt(1) === 'F' ? 'आजोळच्या बाजूचे नातेवाईक' : 'वडिलांच्या बाजूचे नातेवाईक';
+  else if (steps[0] === 'child') sideLabel = 'पुढच्या पिढीतील नातेवाईक';
+
+  const genLabel =
+    genDiff === 0
+      ? 'समान पिढी'
+      : genDiff > 0
+      ? `${genDiff} पिढी वर`
+      : `${Math.abs(genDiff)} पिढी खाली`;
+
+  const viaMarriage = spouseCount > 0 && steps[0] !== 'spouse' ? ' · लग्नसंबंधाने' : '';
+  return `Extended Relative (${sideLabel}${viaMarriage} · ${genLabel})`;
 }
 
 export default function App() {
@@ -701,7 +806,7 @@ export default function App() {
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `sakhalkar-family-tree-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `Sakhalkar-Extended-Family-Tree-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
   };
 
@@ -752,7 +857,7 @@ export default function App() {
           <div className="w-12 h-12 rounded-xl bg-teal-600 text-white flex items-center justify-center mb-4">
             <GitBranch className="w-6 h-6" />
           </div>
-          <h1 className="text-2xl font-bold text-stone-900">Sakhalkar Family Tree</h1>
+          <h1 className="text-2xl font-bold text-stone-900">Sakhalkar & Extended Family Tree</h1>
           <p className="text-stone-500 text-sm mt-1">
             Private digital archive connecting Sakhalkar, Patkar, Kamat, Tendulkar &amp; Sinkar families.
           </p>
@@ -853,7 +958,7 @@ export default function App() {
             <GitBranch className="w-5 h-5" />
           </div>
           <div>
-            <div className="font-bold leading-tight">Sakhalkar Family Tree</div>
+            <div className="font-bold leading-tight">Sakhalkar & Extended Family Tree</div>
             <div className="text-[11px] text-stone-500 flex items-center gap-2">
               <span>{effectiveData.persons.length} members</span>
               <span>•</span>
@@ -1075,10 +1180,19 @@ export default function App() {
         )}
 
         {activeTab === 'relation' && (
-          <div className="max-w-2xl mx-auto p-6 space-y-6">
-            <div className="bg-white rounded-2xl p-6 border border-stone-200 shadow-sm space-y-4">
-              <h2 className="text-lg font-bold">How Are Two Relatives Connected?</h2>
-              <div className="grid sm:grid-cols-2 gap-4">
+          <div className="w-full px-4 sm:px-6 py-5 space-y-5">
+            <div className="bg-white rounded-2xl p-5 border border-stone-200 shadow-sm space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <h2 className="text-lg font-bold">How Are Two Relatives Connected?</h2>
+                <button
+                  type="button"
+                  onClick={() => { setRelA(relB); setRelB(relA); }}
+                  className="px-3 py-1.5 rounded-lg border border-stone-200 hover:bg-stone-50 text-xs font-semibold text-stone-700"
+                >
+                  Swap A ↔ B
+                </button>
+              </div>
+              <div className="grid sm:grid-cols-2 gap-4 max-w-3xl">
                 <div>
                   <label className="block text-xs font-semibold text-stone-500 mb-1">Person A</label>
                   <SearchableSelect options={personOptions} value={relA} onChange={setRelA} placeholder="Type a name..." />
