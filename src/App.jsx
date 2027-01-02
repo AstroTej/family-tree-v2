@@ -3,7 +3,8 @@ import {
   Search, Users, Calendar, GitBranch, Plus, Edit3, Trash2, Lock,
   ZoomIn, ZoomOut, Maximize2, Download, Upload, History, RotateCcw,
   X, Camera, Heart, MapPin, Briefcase, GraduationCap, AlertTriangle,
-  Check, Share2, Network, ChevronRight, ChevronDown, ChevronsUpDown
+  Check, Share2, Network, ChevronRight, ChevronDown, ChevronsUpDown,
+  Inbox, UserPlus, CheckCircle2, XCircle
 } from 'lucide-react';
 import { initializeApp, getApps } from 'firebase/app';
 import { getAuth, signInAnonymously } from 'firebase/auth';
@@ -32,6 +33,16 @@ if (HAS_FIREBASE) {
 const VIEW_PASSCODE = import.meta.env.VITE_VIEW_PASSCODE || 'FamilyView2026';
 const ADMIN_PASSCODE = import.meta.env.VITE_ADMIN_PASSCODE || 'SakhalkarAdmin';
 const LOCAL_KEY = 'sakhalkar_family_tree_v2_1';
+const LOCAL_SUGGESTIONS_KEY = 'sakhalkar_family_suggestions_v2_1';
+
+const getViewerClientId = () => {
+  let id = localStorage.getItem('ft_viewer_id');
+  if (!id) {
+    id = `v_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    localStorage.setItem('ft_viewer_id', id);
+  }
+  return id;
+};
 
 const SEED_DATA = {
   persons: [
@@ -88,7 +99,100 @@ const compressImageToWebP = (file) =>
     reader.readAsDataURL(file);
   });
 
-// --- Reusable Searchable Dropdown (handles 750+ items smoothly) ---
+// --- Pure Mutation Engine (used for Admin Save, Viewer Local Preview, and Admin Approval) ---
+function applyMutation(baseData, mutation, editorLabel = 'Admin', recordAudit = true) {
+  const { mode, form, newPersonId, addChildForId, addParentForId } = mutation;
+  const snapshot = { persons: baseData.persons, unions: baseData.unions };
+  let nextPersons = [...baseData.persons];
+  let nextUnions = [...baseData.unions];
+  let targetId = form.id || newPersonId || `p_${Date.now()}`;
+
+  const { spouseId, anniversary, ...cleanPerson } = form;
+
+  // If adding a child for someone who doesn't have a union yet, create one
+  let resolvedParentUnionId = cleanPerson.parentUnionId || null;
+  if (mode === 'add' && addChildForId && !resolvedParentUnionId) {
+    const existingUnion =
+      nextUnions.find((u) => (u.partnerIds || []).includes(addChildForId) && u.partnerIds.length > 1) ||
+      nextUnions.find((u) => (u.partnerIds || []).includes(addChildForId));
+    if (existingUnion) {
+      resolvedParentUnionId = existingUnion.id;
+    } else {
+      const newUid = `u_c_${targetId}`;
+      nextUnions.push({ id: newUid, partnerIds: [addChildForId], anniversary: '', status: 'married' });
+      resolvedParentUnionId = newUid;
+    }
+  }
+
+  if (mode === 'edit') {
+    nextPersons = nextPersons.map((p) => (p.id === targetId ? { ...p, ...cleanPerson, parentUnionId: resolvedParentUnionId } : p));
+  } else {
+    nextPersons.push({ ...cleanPerson, id: targetId, parentUnionId: resolvedParentUnionId });
+  }
+
+  // If adding a parent for a specific child, link the child to this parent's union
+  if (mode === 'add' && addParentForId) {
+    const child = nextPersons.find((p) => p.id === addParentForId);
+    if (child) {
+      if (child.parentUnionId) {
+        const uIdx = nextUnions.findIndex((u) => u.id === child.parentUnionId);
+        if (uIdx !== -1 && !(nextUnions[uIdx].partnerIds || []).includes(targetId)) {
+          nextUnions[uIdx] = {
+            ...nextUnions[uIdx],
+            partnerIds: [...(nextUnions[uIdx].partnerIds || []), targetId],
+          };
+        }
+      } else {
+        const newUid = `u_p_${targetId}`;
+        nextUnions.push({ id: newUid, partnerIds: [targetId], anniversary: '', status: 'married' });
+        nextPersons = nextPersons.map((p) => (p.id === addParentForId ? { ...p, parentUnionId: newUid } : p));
+      }
+    }
+  }
+
+  // Link spouse (upgrades 1-person union instead of creating duplicates)
+  if (spouseId && spouseId !== targetId) {
+    const alreadyLinked = nextUnions.some(
+      (u) => (u.partnerIds || []).includes(targetId) && (u.partnerIds || []).includes(spouseId)
+    );
+    if (!alreadyLinked) {
+      const singleIdx = nextUnions.findIndex(
+        (u) => u.partnerIds?.length === 1 && (u.partnerIds[0] === spouseId || u.partnerIds[0] === targetId)
+      );
+      if (singleIdx !== -1) {
+        nextUnions[singleIdx] = {
+          ...nextUnions[singleIdx],
+          partnerIds: [spouseId, targetId],
+          anniversary: anniversary || nextUnions[singleIdx].anniversary || '',
+        };
+      } else {
+        nextUnions.push({
+          id: `u_s_${targetId}`,
+          partnerIds: [spouseId, targetId],
+          anniversary: anniversary || '',
+          status: 'married',
+        });
+      }
+    }
+  }
+
+  const nextAudit = recordAudit
+    ? [
+        {
+          id: `log_${Date.now()}`,
+          editor: editorLabel,
+          action: `${mode === 'edit' ? 'Edited' : 'Added'} ${fullName(form)}`,
+          time: new Date().toLocaleString('en-IN'),
+          prev: snapshot,
+        },
+        ...(baseData.auditLog || []),
+      ].slice(0, 30)
+    : baseData.auditLog || [];
+
+  return { persons: nextPersons, unions: nextUnions, auditLog: nextAudit };
+}
+
+// --- Reusable Searchable Dropdown ---
 function SearchableSelect({ options, value, onChange, placeholder = 'Search...', emptyLabel = '— None —', allowEmpty = false }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -168,11 +272,6 @@ function SearchableSelect({ options, value, onChange, placeholder = 'Search...',
                 {opt.sublabel && <span className="text-xs text-stone-400 shrink-0 truncate max-w-[40%]">{opt.sublabel}</span>}
               </button>
             ))}
-            {filtered.length === 60 && (
-              <div className="px-3 py-1.5 text-[11px] text-stone-400 bg-stone-50 text-center">
-                Showing top 60 matches — type more to narrow down
-              </div>
-            )}
           </div>
         </div>
       )}
@@ -249,6 +348,7 @@ export default function App() {
   const [editorName, setEditorName] = useState(() => localStorage.getItem('ft_editor') || '');
   const [passInput, setPassInput] = useState('');
   const [authError, setAuthError] = useState('');
+  const myViewerId = useMemo(() => getViewerClientId(), []);
 
   const [data, setData] = useState(() => {
     try {
@@ -256,6 +356,14 @@ export default function App() {
       return saved ? JSON.parse(saved) : SEED_DATA;
     } catch {
       return SEED_DATA;
+    }
+  });
+  const [suggestions, setSuggestions] = useState(() => {
+    try {
+      const saved = localStorage.getItem(LOCAL_SUGGESTIONS_KEY);
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
     }
   });
   const [photos, setPhotos] = useState({});
@@ -268,9 +376,9 @@ export default function App() {
   const [relA, setRelA] = useState('p_tejas');
   const [relB, setRelB] = useState('p_priyadarshini');
   const [showHistory, setShowHistory] = useState(false);
+  const [showSuggestions, setShowSuggestions] = useState(false);
   const [editModal, setEditModal] = useState(null);
 
-  // Pan & Zoom state
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const dragRef = useRef({ active: false, x: 0, y: 0 });
@@ -280,6 +388,7 @@ export default function App() {
     if (!HAS_FIREBASE || !role) return;
     let unsubGraph = null;
     let unsubPhotos = null;
+    let unsubSuggestions = null;
 
     signInAnonymously(auth)
       .then(() => {
@@ -295,12 +404,18 @@ export default function App() {
         unsubPhotos = onSnapshot(doc(db, 'familyTree', 'photos'), (snap) => {
           if (snap.exists()) setPhotos(snap.data());
         });
+        unsubSuggestions = onSnapshot(doc(db, 'familyTree', 'suggestions'), (snap) => {
+          if (snap.exists() && Array.isArray(snap.data().items)) {
+            setSuggestions(snap.data().items);
+          }
+        });
       })
       .catch(() => setSyncStatus('Local Fallback'));
 
     return () => {
       if (unsubGraph) unsubGraph();
       if (unsubPhotos) unsubPhotos();
+      if (unsubSuggestions) unsubSuggestions();
     };
   }, [role]);
 
@@ -316,6 +431,18 @@ export default function App() {
     }
   };
 
+  const persistSuggestions = async (nextItems) => {
+    setSuggestions(nextItems);
+    localStorage.setItem(LOCAL_SUGGESTIONS_KEY, JSON.stringify(nextItems));
+    if (HAS_FIREBASE && db) {
+      try {
+        await setDoc(doc(db, 'familyTree', 'suggestions'), { items: nextItems });
+      } catch (e) {
+        console.error('Suggestions save failed:', e);
+      }
+    }
+  };
+
   const persistPhoto = async (personId, dataUrl) => {
     const next = { ...photos, [personId]: dataUrl };
     setPhotos(next);
@@ -327,6 +454,20 @@ export default function App() {
       }
     }
   };
+
+  // For Viewers: overlay their OWN pending suggestions onto the live tree so they can see their edits immediately
+  const myPendingSuggestions = useMemo(
+    () => (role === 'viewer' ? suggestions.filter((s) => s.viewerId === myViewerId) : []),
+    [role, suggestions, myViewerId]
+  );
+
+  const effectiveData = useMemo(() => {
+    if (role !== 'viewer' || myPendingSuggestions.length === 0) return data;
+    return myPendingSuggestions.reduce(
+      (acc, sug) => applyMutation(acc, sug.mutation, sug.submittedBy, false),
+      data
+    );
+  }, [data, role, myPendingSuggestions]);
 
   const handleUnlock = (e) => {
     e.preventDefault();
@@ -344,20 +485,20 @@ export default function App() {
     }
   };
 
-  // Derived maps
-  const pMap = useMemo(() => Object.fromEntries(data.persons.map((p) => [p.id, p])), [data.persons]);
-  const uMap = useMemo(() => Object.fromEntries(data.unions.map((u) => [u.id, u])), [data.unions]);
+  // Derived maps (using effectiveData so viewers see their own pending edits)
+  const pMap = useMemo(() => Object.fromEntries(effectiveData.persons.map((p) => [p.id, p])), [effectiveData.persons]);
+  const uMap = useMemo(() => Object.fromEntries(effectiveData.unions.map((u) => [u.id, u])), [effectiveData.unions]);
 
   const getSpouse = (pid) => {
-    const u = data.unions.find((un) => (un.partnerIds || []).includes(pid) && un.partnerIds.length > 1);
+    const u = effectiveData.unions.find((un) => (un.partnerIds || []).includes(pid) && un.partnerIds.length > 1);
     if (!u) return null;
     const otherId = u.partnerIds.find((id) => id !== pid);
     return { spouse: pMap[otherId] || null, union: u };
   };
 
   const getChildren = (pid) => {
-    const myUnions = data.unions.filter((u) => (u.partnerIds || []).includes(pid)).map((u) => u.id);
-    return data.persons.filter((p) => myUnions.includes(p.parentUnionId));
+    const myUnions = effectiveData.unions.filter((u) => (u.partnerIds || []).includes(pid)).map((u) => u.id);
+    return effectiveData.persons.filter((p) => myUnions.includes(p.parentUnionId));
   };
 
   const getParents = (pid) => {
@@ -369,24 +510,74 @@ export default function App() {
   const getSiblings = (pid) => {
     const p = pMap[pid];
     if (!p?.parentUnionId) return [];
-    return data.persons.filter((x) => x.parentUnionId === p.parentUnionId && x.id !== pid);
+    return effectiveData.persons.filter((x) => x.parentUnionId === p.parentUnionId && x.id !== pid);
   };
 
-  // Options for SearchableSelect across the app
+  // Quick-Add Related Person helpers
+  const openAddChild = (person) => {
+    const sp = getSpouse(person.id);
+    const father = person.gender === 'M' ? person : sp?.spouse?.gender === 'M' ? sp.spouse : person;
+    const existingUnion =
+      effectiveData.unions.find((u) => (u.partnerIds || []).includes(person.id) && u.partnerIds.length > 1) ||
+      effectiveData.unions.find((u) => (u.partnerIds || []).includes(person.id));
+    setEditModal({
+      mode: 'add',
+      title: `Add Child of ${fullName(person)}`,
+      addChildForId: person.id,
+      person: {
+        firstName: '',
+        lastName: father?.lastName || '',
+        gender: 'M',
+        isLiving: true,
+        parentUnionId: existingUnion?.id || '',
+      },
+    });
+  };
+
+  const openAddSpouse = (person) => {
+    setEditModal({
+      mode: 'add',
+      title: `Add Spouse of ${fullName(person)}`,
+      person: {
+        firstName: '',
+        lastName: '',
+        gender: person.gender === 'M' ? 'F' : 'M',
+        isLiving: true,
+        spouseId: person.id,
+      },
+    });
+  };
+
+  const openAddParent = (person) => {
+    const existingParents = getParents(person.id);
+    const defaultGender = existingParents[0]?.gender === 'M' ? 'F' : 'M';
+    setEditModal({
+      mode: 'add',
+      title: `Add Parent of ${fullName(person)}`,
+      addParentForId: person.id,
+      person: {
+        firstName: '',
+        lastName: defaultGender === 'M' ? person.lastName || '' : '',
+        gender: defaultGender,
+        isLiving: true,
+      },
+    });
+  };
+
   const personOptions = useMemo(
     () =>
-      data.persons.map((p) => ({
+      effectiveData.persons.map((p) => ({
         value: p.id,
         label: fullName(p),
         sublabel: [p.aliases?.[0] ? `"${p.aliases[0]}"` : '', p.city || p.dob?.slice(0, 4) || ''].filter(Boolean).join(' · '),
         searchText: [p.firstName, p.lastName, p.maidenName, p.city, ...(p.aliases || [])].filter(Boolean).join(' '),
       })),
-    [data.persons]
+    [effectiveData.persons]
   );
 
   const unionOptions = useMemo(
     () =>
-      data.unions.map((u) => {
+      effectiveData.unions.map((u) => {
         const names = (u.partnerIds || []).map((id) => fullName(pMap[id])).filter(Boolean).join(' & ');
         return {
           value: u.id,
@@ -395,14 +586,13 @@ export default function App() {
           searchText: names,
         };
       }),
-    [data.unions, pMap]
+    [effectiveData.unions, pMap]
   );
 
-  // Search results
   const searchResults = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return [];
-    return data.persons
+    return effectiveData.persons
       .filter((p) =>
         [p.firstName, p.lastName, p.maidenName, p.city, p.occupation, ...(p.aliases || [])]
           .filter(Boolean)
@@ -411,17 +601,17 @@ export default function App() {
           .includes(q)
       )
       .slice(0, 30);
-  }, [searchQuery, data.persons]);
+  }, [searchQuery, effectiveData.persons]);
 
   const upcomingEvents = useMemo(() => {
     const list = [];
-    data.persons.forEach((p) => {
+    effectiveData.persons.forEach((p) => {
       if (p.dob && p.isLiving !== false) {
         const days = getNextOccurrenceDays(p.dob);
         if (days !== null) list.push({ type: 'Birthday', label: fullName(p), date: p.dob, days, id: p.id });
       }
     });
-    data.unions.forEach((u) => {
+    effectiveData.unions.forEach((u) => {
       if (u.anniversary) {
         const days = getNextOccurrenceDays(u.anniversary);
         const names = (u.partnerIds || []).map((id) => pMap[id]?.firstName).filter(Boolean).join(' & ');
@@ -429,69 +619,51 @@ export default function App() {
       }
     });
     return list.sort((a, b) => a.days - b.days);
-  }, [data.persons, data.unions, pMap]);
+  }, [effectiveData.persons, effectiveData.unions, pMap]);
 
   const relResult = useMemo(
-    () => findRelationshipPath(data.persons, data.unions, relA, relB),
-    [data.persons, data.unions, relA, relB]
+    () => findRelationshipPath(effectiveData.persons, effectiveData.unions, relA, relB),
+    [effectiveData.persons, effectiveData.unions, relA, relB]
   );
 
-  // Admin Save Member (fixes spouse upgrade + supports linking spouse in edit mode)
+  // Save Member (Admin publishes live; Viewer submits suggestion + sees local preview)
   const handleSaveMember = (form) => {
-    const who = editorName.trim() || 'Admin';
-    const snapshot = { persons: data.persons, unions: data.unions };
-    let nextPersons = [...data.persons];
-    let nextUnions = [...data.unions];
-    let targetId = form.id;
-
-    if (editModal.mode === 'edit') {
-      const { spouseId, anniversary, ...cleanPerson } = form;
-      nextPersons = nextPersons.map((p) => (p.id === form.id ? { ...p, ...cleanPerson } : p));
-    } else {
-      targetId = `p_${Date.now()}`;
-      const { spouseId, anniversary, ...cleanPerson } = form;
-      nextPersons.push({ ...cleanPerson, id: targetId, parentUnionId: cleanPerson.parentUnionId || null });
-    }
-
-    if (form.spouseId && form.spouseId !== targetId) {
-      const alreadyLinked = nextUnions.some(
-        (u) => (u.partnerIds || []).includes(targetId) && (u.partnerIds || []).includes(form.spouseId)
-      );
-      if (!alreadyLinked) {
-        const singleIdx = nextUnions.findIndex(
-          (u) => u.partnerIds?.length === 1 && (u.partnerIds[0] === form.spouseId || u.partnerIds[0] === targetId)
-        );
-        if (singleIdx !== -1) {
-          nextUnions[singleIdx] = {
-            ...nextUnions[singleIdx],
-            partnerIds: [form.spouseId, targetId],
-            anniversary: form.anniversary || nextUnions[singleIdx].anniversary || '',
-          };
-        } else {
-          nextUnions.push({
-            id: `u_${Date.now()}`,
-            partnerIds: [form.spouseId, targetId],
-            anniversary: form.anniversary || '',
-            status: 'married',
-          });
-        }
-      }
-    }
-
-    const logEntry = {
-      id: `log_${Date.now()}`,
-      editor: who,
-      action: `${editModal.mode === 'edit' ? 'Edited' : 'Added'} ${fullName(form)}`,
-      time: new Date().toLocaleString('en-IN'),
-      prev: snapshot,
+    const who = editorName.trim() || (role === 'admin' ? 'Admin' : 'Family Member');
+    const mutation = {
+      mode: editModal.mode,
+      form,
+      newPersonId: editModal.mode === 'add' ? `p_${Date.now()}` : form.id,
+      addChildForId: editModal.addChildForId || null,
+      addParentForId: editModal.addParentForId || null,
     };
 
-    persistData({
-      persons: nextPersons,
-      unions: nextUnions,
-      auditLog: [logEntry, ...(data.auditLog || [])].slice(0, 30),
-    });
+    if (role === 'admin') {
+      const nextData = applyMutation(data, mutation, who, true);
+      persistData(nextData);
+    } else {
+      const suggestion = {
+        id: `sug_${Date.now()}`,
+        viewerId: myViewerId,
+        submittedBy: who,
+        time: new Date().toLocaleString('en-IN'),
+        summary: editModal.title
+          ? `${editModal.title}: ${fullName(form)}`
+          : `${editModal.mode === 'edit' ? 'Edit' : 'Add'} ${fullName(form)}`,
+        mutation,
+      };
+      persistSuggestions([suggestion, ...suggestions]);
+    }
     setEditModal(null);
+  };
+
+  const handleApproveSuggestion = (sug) => {
+    const nextData = applyMutation(data, sug.mutation, `${sug.submittedBy} (Approved by ${editorName || 'Admin'})`, true);
+    persistData(nextData);
+    persistSuggestions(suggestions.filter((s) => s.id !== sug.id));
+  };
+
+  const handleRejectSuggestion = (sugId) => {
+    persistSuggestions(suggestions.filter((s) => s.id !== sugId));
   };
 
   const handleDeleteMember = (pid) => {
@@ -609,7 +781,7 @@ export default function App() {
     );
   }
 
-  const focusPerson = pMap[focusId] || data.persons[0];
+  const focusPerson = pMap[focusId] || effectiveData.persons[0];
   const parents = focusPerson ? getParents(focusPerson.id) : [];
   const grandparents = parents.flatMap((p) => getParents(p.id));
   const spouseInfo = focusPerson ? getSpouse(focusPerson.id) : null;
@@ -659,6 +831,21 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-stone-50 text-stone-900 flex flex-col">
+      {/* Viewer Pending Banner */}
+      {role === 'viewer' && myPendingSuggestions.length > 0 && (
+        <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 text-xs text-amber-900 flex items-center justify-between gap-2">
+          <span>
+            You have <strong>{myPendingSuggestions.length}</strong> suggested edit(s) visible in your preview — awaiting Admin approval to go public.
+          </span>
+          <button
+            onClick={() => setShowSuggestions(true)}
+            className="font-semibold underline hover:text-amber-700 shrink-0"
+          >
+            View My Suggestions
+          </button>
+        </div>
+      )}
+
       {/* Top Bar */}
       <header className="bg-white border-b border-stone-200 px-4 py-3 flex flex-wrap items-center justify-between gap-3 sticky top-0 z-30">
         <div className="flex items-center gap-2.5">
@@ -668,10 +855,14 @@ export default function App() {
           <div>
             <div className="font-bold leading-tight">Sakhalkar Family Tree</div>
             <div className="text-[11px] text-stone-500 flex items-center gap-2">
-              <span>{data.persons.length} members</span>
+              <span>{effectiveData.persons.length} members</span>
               <span>•</span>
               <span className="text-teal-600 font-medium">{syncStatus}</span>
-              {role === 'admin' && <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold">Admin</span>}
+              {role === 'admin' ? (
+                <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold">Admin</span>
+              ) : (
+                <span className="px-1.5 py-0.5 rounded bg-stone-100 text-stone-600 font-medium">Viewer</span>
+              )}
             </div>
           </div>
         </div>
@@ -708,13 +899,26 @@ export default function App() {
 
         {/* Actions */}
         <div className="flex items-center gap-2">
+          <button
+            onClick={() => setEditModal({ mode: 'add', person: { firstName: '', lastName: 'Sakhalkar', gender: 'M', isLiving: true } })}
+            className="px-3 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-sm font-semibold flex items-center gap-1.5"
+          >
+            <Plus className="w-4 h-4" /> {role === 'admin' ? 'Add Member' : 'Suggest Member'}
+          </button>
+
           {role === 'admin' && (
             <>
               <button
-                onClick={() => setEditModal({ mode: 'add', person: { firstName: '', lastName: 'Sakhalkar', gender: 'M', isLiving: true } })}
-                className="px-3 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-sm font-semibold flex items-center gap-1.5"
+                onClick={() => setShowSuggestions(true)}
+                title="Review Viewer Suggestions"
+                className="relative p-2 rounded-xl border border-stone-200 hover:bg-stone-100"
               >
-                <Plus className="w-4 h-4" /> Add Member
+                <Inbox className="w-4 h-4" />
+                {suggestions.length > 0 && (
+                  <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-bold flex items-center justify-center">
+                    {suggestions.length}
+                  </span>
+                )}
               </button>
               <button onClick={() => setShowHistory(true)} title="Edit History" className="p-2 rounded-xl border border-stone-200 hover:bg-stone-100">
                 <History className="w-4 h-4" />
@@ -793,18 +997,46 @@ export default function App() {
                 </div>
               )}
 
-              <div className="flex flex-col items-center gap-2">
-                <span className="text-[11px] uppercase tracking-wider font-semibold text-teal-600">Focused Person</span>
-                <div className="flex flex-wrap items-center justify-center gap-4">
-                  <PersonCard person={focusPerson} isFocus />
-                  {spouseInfo?.spouse && (
-                    <>
-                      <Heart className="w-5 h-5 text-rose-500 fill-rose-500" />
-                      <PersonCard person={spouseInfo.spouse} />
-                    </>
-                  )}
+              {/* Focused Person + Quick Add Related Bar */}
+              {focusPerson && (
+                <div className="flex flex-col items-center gap-2.5">
+                  <span className="text-[11px] uppercase tracking-wider font-semibold text-teal-600">Focused Person</span>
+                  <div className="flex flex-wrap items-center justify-center gap-4">
+                    <PersonCard person={focusPerson} isFocus />
+                    {spouseInfo?.spouse && (
+                      <>
+                        <Heart className="w-5 h-5 text-rose-500 fill-rose-500" />
+                        <PersonCard person={spouseInfo.spouse} />
+                      </>
+                    )}
+                  </div>
+                  {/* Quick-Add Related Buttons */}
+                  <div className="flex flex-wrap items-center justify-center gap-2 mt-1">
+                    <button
+                      onClick={() => openAddChild(focusPerson)}
+                      className="px-2.5 py-1 rounded-lg bg-white border border-teal-200 text-teal-700 hover:bg-teal-50 text-xs font-semibold flex items-center gap-1 shadow-xs"
+                    >
+                      <UserPlus className="w-3.5 h-3.5" /> + Child
+                    </button>
+                    {!spouseInfo?.spouse && (
+                      <button
+                        onClick={() => openAddSpouse(focusPerson)}
+                        className="px-2.5 py-1 rounded-lg bg-white border border-rose-200 text-rose-700 hover:bg-rose-50 text-xs font-semibold flex items-center gap-1 shadow-xs"
+                      >
+                        <Heart className="w-3.5 h-3.5" /> + Spouse
+                      </button>
+                    )}
+                    {parents.length < 2 && (
+                      <button
+                        onClick={() => openAddParent(focusPerson)}
+                        className="px-2.5 py-1 rounded-lg bg-white border border-stone-200 text-stone-700 hover:bg-stone-100 text-xs font-semibold flex items-center gap-1 shadow-xs"
+                      >
+                        <UserPlus className="w-3.5 h-3.5" /> + Parent
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
+              )}
 
               {children.length > 0 && (
                 <div className="flex flex-col items-center gap-2">
@@ -827,12 +1059,10 @@ export default function App() {
           </div>
         )}
 
-        {/* Holistic Big Picture View */}
         {activeTab === 'bigpicture' && (
           <BigPictureView
-            persons={data.persons}
-            unions={data.unions}
-            pMap={pMap}
+            persons={effectiveData.persons}
+            unions={effectiveData.unions}
             role={role}
             getSpouse={getSpouse}
             getChildren={getChildren}
@@ -844,7 +1074,6 @@ export default function App() {
           />
         )}
 
-        {/* Relationship Path Finder (Searchable!) */}
         {activeTab === 'relation' && (
           <div className="max-w-2xl mx-auto p-6 space-y-6">
             <div className="bg-white rounded-2xl p-6 border border-stone-200 shadow-sm space-y-4">
@@ -852,37 +1081,20 @@ export default function App() {
               <div className="grid sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-semibold text-stone-500 mb-1">Person A</label>
-                  <SearchableSelect
-                    options={personOptions}
-                    value={relA}
-                    onChange={setRelA}
-                    placeholder="Type a name..."
-                  />
+                  <SearchableSelect options={personOptions} value={relA} onChange={setRelA} placeholder="Type a name..." />
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-stone-500 mb-1">Person B</label>
-                  <SearchableSelect
-                    options={personOptions}
-                    value={relB}
-                    onChange={setRelB}
-                    placeholder="Type a name..."
-                  />
+                  <SearchableSelect options={personOptions} value={relB} onChange={setRelB} placeholder="Type a name..." />
                 </div>
               </div>
               {relResult ? (
-                <div className="p-4 rounded-xl bg-teal-50 border border-teal-200 space-y-3">
-                  <div className="text-teal-900 font-bold text-base">{relResult.label}</div>
-                  <div className="flex flex-wrap items-center gap-2 text-sm">
-                    {relResult.path.map((step, idx) => (
-                      <React.Fragment key={step.id}>
-                        <span className="px-2.5 py-1 rounded-lg bg-white border border-teal-200 font-medium">
-                          {fullName(pMap[step.id])}
-                        </span>
-                        {idx < relResult.path.length - 1 && <span className="text-teal-600">→</span>}
-                      </React.Fragment>
-                    ))}
-                  </div>
-                </div>
+                <RelationshipDiagram
+                  relResult={relResult}
+                  pMap={pMap}
+                  getSpouse={getSpouse}
+                  onSelect={(pid) => { setFocusId(pid); setActiveTab('tree'); setPan({ x: 0, y: 0 }); }}
+                />
               ) : (
                 <p className="text-sm text-stone-500">Select two connected people to trace their relationship path.</p>
               )}
@@ -890,7 +1102,6 @@ export default function App() {
           </div>
         )}
 
-        {/* Calendar */}
         {activeTab === 'calendar' && (
           <div className="max-w-2xl mx-auto p-6 space-y-3">
             <h2 className="text-lg font-bold mb-2">Upcoming Birthdays &amp; Anniversaries</h2>
@@ -910,10 +1121,9 @@ export default function App() {
           </div>
         )}
 
-        {/* Directory */}
         {activeTab === 'directory' && (
           <div className="max-w-4xl mx-auto p-6 grid sm:grid-cols-2 md:grid-cols-3 gap-4">
-            {data.persons.map((p) => (
+            {effectiveData.persons.map((p) => (
               <div
                 key={p.id}
                 onClick={() => setSelectedId(p.id)}
@@ -973,6 +1183,17 @@ export default function App() {
               {selectedPerson.occupation && <div className="flex items-center gap-2"><Briefcase className="w-4 h-4 text-stone-400" /> {selectedPerson.occupation}</div>}
             </div>
 
+            {/* Quick Add Related from Drawer */}
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button onClick={() => { openAddChild(selectedPerson); setSelectedId(null); }} className="px-2.5 py-1.5 rounded-lg bg-teal-50 text-teal-700 text-xs font-semibold">+ Add Child</button>
+              {!getSpouse(selectedPerson.id)?.spouse && (
+                <button onClick={() => { openAddSpouse(selectedPerson); setSelectedId(null); }} className="px-2.5 py-1.5 rounded-lg bg-rose-50 text-rose-700 text-xs font-semibold">+ Add Spouse</button>
+              )}
+              {getParents(selectedPerson.id).length < 2 && (
+                <button onClick={() => { openAddParent(selectedPerson); setSelectedId(null); }} className="px-2.5 py-1.5 rounded-lg bg-stone-100 text-stone-700 text-xs font-semibold">+ Add Parent</button>
+              )}
+            </div>
+
             <div className="flex gap-2 pt-2">
               <button
                 onClick={() => { setFocusId(selectedPerson.id); setActiveTab('tree'); setSelectedId(null); }}
@@ -980,39 +1201,39 @@ export default function App() {
               >
                 Focus Tree Here
               </button>
+              <button
+                onClick={() => {
+                  const sp = getSpouse(selectedPerson.id);
+                  setEditModal({
+                    mode: 'edit',
+                    person: { ...selectedPerson, spouseId: sp?.spouse?.id || '', anniversary: sp?.union?.anniversary || '' },
+                  });
+                  setSelectedId(null);
+                }}
+                title={role === 'admin' ? 'Edit Member' : 'Suggest Edit'}
+                className="px-3 py-2 rounded-xl border border-stone-200 hover:bg-stone-100 text-xs font-semibold flex items-center gap-1"
+              >
+                <Edit3 className="w-4 h-4" /> {role === 'admin' ? '' : 'Suggest'}
+              </button>
               {role === 'admin' && (
-                <>
-                  <button
-                    onClick={() => {
-                      const sp = getSpouse(selectedPerson.id);
-                      setEditModal({
-                        mode: 'edit',
-                        person: { ...selectedPerson, spouseId: sp?.spouse?.id || '', anniversary: sp?.union?.anniversary || '' },
-                      });
-                      setSelectedId(null);
-                    }}
-                    className="p-2 rounded-xl border border-stone-200 hover:bg-stone-100"
-                  >
-                    <Edit3 className="w-4 h-4" />
-                  </button>
-                  <button
-                    onClick={() => handleDeleteMember(selectedPerson.id)}
-                    className="p-2 rounded-xl border border-rose-200 text-rose-600 hover:bg-rose-50"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </>
+                <button
+                  onClick={() => handleDeleteMember(selectedPerson.id)}
+                  className="p-2 rounded-xl border border-rose-200 text-rose-600 hover:bg-rose-50"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
               )}
             </div>
           </div>
         </div>
       )}
 
-      {/* Add / Edit Modal */}
+      {/* Add / Edit / Suggest Modal */}
       {editModal && (
         <MemberModal
           modal={editModal}
-          persons={data.persons}
+          role={role}
+          persons={effectiveData.persons}
           personOptions={personOptions}
           unionOptions={unionOptions}
           editorName={editorName}
@@ -1020,6 +1241,54 @@ export default function App() {
           onClose={() => setEditModal(null)}
           onSave={handleSaveMember}
         />
+      )}
+
+      {/* Suggestions Review Drawer (Admin approves/rejects; Viewer views/cancels own) */}
+      {showSuggestions && (
+        <div className="fixed inset-0 bg-black/30 z-50 flex justify-end" onClick={() => setShowSuggestions(false)}>
+          <div className="bg-white w-full max-w-md p-6 overflow-y-auto space-y-4" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-lg">
+                {role === 'admin' ? `Pending Suggestions (${suggestions.length})` : `My Pending Suggestions (${myPendingSuggestions.length})`}
+              </h3>
+              <button onClick={() => setShowSuggestions(false)}><X className="w-5 h-5" /></button>
+            </div>
+            {(role === 'admin' ? suggestions : myPendingSuggestions).length === 0 && (
+              <p className="text-sm text-stone-500">No pending suggestions.</p>
+            )}
+            {(role === 'admin' ? suggestions : myPendingSuggestions).map((sug) => (
+              <div key={sug.id} className="p-3.5 rounded-xl border border-stone-200 space-y-2">
+                <div className="text-sm font-semibold text-stone-900">{sug.summary}</div>
+                <div className="text-xs text-stone-500">Suggested by {sug.submittedBy} · {sug.time}</div>
+                <div className="flex gap-2 pt-1">
+                  {role === 'admin' ? (
+                    <>
+                      <button
+                        onClick={() => handleApproveSuggestion(sug)}
+                        className="flex-1 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold flex items-center justify-center gap-1"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" /> Approve &amp; Publish
+                      </button>
+                      <button
+                        onClick={() => handleRejectSuggestion(sug.id)}
+                        className="px-3 py-1.5 rounded-lg border border-rose-200 text-rose-600 hover:bg-rose-50 text-xs font-semibold flex items-center gap-1"
+                      >
+                        <XCircle className="w-3.5 h-3.5" /> Reject
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      onClick={() => handleRejectSuggestion(sug.id)}
+                      className="px-3 py-1.5 rounded-lg border border-stone-200 text-stone-600 hover:bg-stone-50 text-xs font-semibold"
+                    >
+                      Withdraw Suggestion
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
       )}
 
       {/* Audit Log Drawer */}
@@ -1049,22 +1318,138 @@ export default function App() {
   );
 }
 
+// --- Pictorial Hierarchy for How Related? ---
+function RelationshipDiagram({ relResult, pMap, getSpouse, onSelect }) {
+  const { path, label } = relResult;
+  const nodes = [];
+  let depth = 0;
+  path.forEach((step, idx) => {
+    if (idx > 0) {
+      if (step.rel === 'parent') depth -= 1;
+      else if (step.rel === 'child') depth += 1;
+    }
+    nodes.push({ id: step.id, rel: step.rel, depth, idx });
+  });
+
+  const minDepth = Math.min(...nodes.map((n) => n.depth));
+  const peakIdx = nodes.findIndex((n) => n.depth === minDepth);
+  const peakNode = nodes[peakIdx];
+  const peakPerson = pMap[peakNode.id];
+  const peakSpouse = getSpouse(peakNode.id)?.spouse;
+
+  const leftBranch = nodes.slice(0, peakIdx).reverse();
+  const rightBranch = nodes.slice(peakIdx + 1);
+  const isDirectLine = leftBranch.length === 0 || rightBranch.length === 0;
+
+  const NodeBox = ({ person, badge, highlight }) => {
+    if (!person) return null;
+    return (
+      <button
+        type="button"
+        onClick={() => onSelect(person.id)}
+        className={`w-full max-w-[210px] text-left px-3 py-2 rounded-xl border transition shadow-sm hover:shadow ${
+          highlight === 'peak'
+            ? 'bg-amber-50 border-amber-300 text-amber-950'
+            : highlight === 'end'
+            ? 'bg-teal-600 border-teal-700 text-white'
+            : 'bg-white border-stone-200 text-stone-800 hover:border-teal-400'
+        }`}
+      >
+        <div className="font-semibold text-xs truncate">{fullName(person)}</div>
+        {badge && (
+          <div className={`text-[10px] mt-0.5 ${highlight === 'end' ? 'text-teal-100' : 'text-stone-500'}`}>
+            {badge}
+          </div>
+        )}
+      </button>
+    );
+  };
+
+  return (
+    <div className="p-5 rounded-2xl bg-stone-50 border border-stone-200 space-y-5">
+      <div className="text-center">
+        <span className="inline-block px-3 py-1 rounded-full bg-teal-100 text-teal-900 font-bold text-sm">{label}</span>
+      </div>
+      <div className="flex flex-col items-center">
+        <div className="text-[10px] uppercase tracking-wider font-semibold text-amber-700 mb-1">
+          {isDirectLine ? 'Oldest in Line' : 'Common Ancestor'}
+        </div>
+        <div className="flex flex-wrap justify-center items-center gap-2">
+          <NodeBox
+            person={peakPerson}
+            badge={peakIdx === 0 ? 'Person A' : peakIdx === nodes.length - 1 ? 'Person B' : 'Shared Ancestor'}
+            highlight={peakIdx === 0 || peakIdx === nodes.length - 1 ? 'end' : 'peak'}
+          />
+          {!isDirectLine && peakSpouse && !nodes.some((n) => n.id === peakSpouse.id) && (
+            <>
+              <Heart className="w-3.5 h-3.5 text-rose-400 fill-rose-400 shrink-0" />
+              <NodeBox person={peakSpouse} badge="Spouse" highlight="peak" />
+            </>
+          )}
+        </div>
+      </div>
+
+      {isDirectLine ? (
+        <div className="flex flex-col items-center gap-2">
+          {(leftBranch.length ? leftBranch : rightBranch).map((n) => (
+            <React.Fragment key={n.id}>
+              <div className="w-px h-4 bg-stone-300" />
+              <NodeBox
+                person={pMap[n.id]}
+                badge={n.idx === 0 ? 'Person A' : n.idx === nodes.length - 1 ? 'Person B' : n.rel === 'spouse' ? 'Spouse' : 'Descendant'}
+                highlight={n.idx === 0 || n.idx === nodes.length - 1 ? 'end' : 'mid'}
+              />
+            </React.Fragment>
+          ))}
+        </div>
+      ) : (
+        <div className="relative pt-4">
+          <div className="hidden sm:block absolute top-0 left-1/4 right-1/4 h-4 border-t-2 border-l-2 border-r-2 border-stone-300 rounded-t-xl" />
+          <div className="grid grid-cols-2 gap-4 sm:gap-8">
+            <div className="flex flex-col items-center gap-2">
+              {leftBranch.map((n, i) => (
+                <React.Fragment key={n.id}>
+                  {i > 0 && <div className="w-px h-4 bg-stone-300" />}
+                  <NodeBox
+                    person={pMap[n.id]}
+                    badge={n.idx === 0 ? 'Person A' : n.rel === 'spouse' ? 'Spouse' : `Gen +${i + 1}`}
+                    highlight={n.idx === 0 ? 'end' : 'mid'}
+                  />
+                </React.Fragment>
+              ))}
+            </div>
+            <div className="flex flex-col items-center gap-2">
+              {rightBranch.map((n, i) => (
+                <React.Fragment key={n.id}>
+                  {i > 0 && <div className="w-px h-4 bg-stone-300" />}
+                  <NodeBox
+                    person={pMap[n.id]}
+                    badge={n.idx === nodes.length - 1 ? 'Person B' : n.rel === 'spouse' ? 'Spouse' : `Gen +${i + 1}`}
+                    highlight={n.idx === nodes.length - 1 ? 'end' : 'mid'}
+                  />
+                </React.Fragment>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // --- Holistic Top-Down Big Picture View ---
-function BigPictureView({ persons, unions, pMap, role, getSpouse, getChildren, onFocus, onEdit }) {
+function BigPictureView({ persons, unions, role, getSpouse, getChildren, onFocus, onEdit }) {
   const [filterText, setFilterText] = useState('');
   const [showIssuesOnly, setShowIssuesOnly] = useState(false);
   const [selectedRootId, setSelectedRootId] = useState('');
   const [expandAll, setExpandAll] = useState(false);
 
-  // Compute root ancestors (no parentUnionId, has children) sorted by subtree size
   const { roots, issues } = useMemo(() => {
-    const childCountCache = {};
     const countSubtree = (pid, seen = new Set()) => {
       if (seen.has(pid)) return 0;
       seen.add(pid);
-      const kids = getChildren(pid);
       let total = 1;
-      for (const k of kids) total += countSubtree(k.id, seen);
+      for (const k of getChildren(pid)) total += countSubtree(k.id, seen);
       return total;
     };
 
@@ -1080,12 +1465,8 @@ function BigPictureView({ persons, unions, pMap, role, getSpouse, getChildren, o
       const sp = getSpouse(p.id)?.spouse;
       const kids = getChildren(p.id);
       const isRoot = !p.parentUnionId && (!sp || !sp.parentUnionId) && kids.length > 0;
-      if (isRoot) {
-        // Deduplicate couples: only include one partner as the root entry
-        if (!sp || p.id < sp.id) {
-          childCountCache[p.id] = countSubtree(p.id);
-          rootCandidates.push({ person: p, spouse: sp, size: childCountCache[p.id] });
-        }
+      if (isRoot && (!sp || p.id < sp.id)) {
+        rootCandidates.push({ person: p, spouse: sp, size: countSubtree(p.id) });
       }
       const disconnected = !p.parentUnionId && !sp && kids.length === 0;
       const duplicate = nameCounts[fullName(p).toLowerCase()] > 1;
@@ -1110,7 +1491,6 @@ function BigPictureView({ persons, unions, pMap, role, getSpouse, getChildren, o
     if (!person || visited.has(person.id)) return null;
     const nextVisited = new Set(visited);
     nextVisited.add(person.id);
-
     const sp = getSpouse(person.id)?.spouse;
     if (sp) nextVisited.add(sp.id);
     const kids = getChildren(person.id);
@@ -1120,11 +1500,7 @@ function BigPictureView({ persons, unions, pMap, role, getSpouse, getChildren, o
 
     return (
       <div className={depth > 0 ? 'ml-5 pl-3 border-l border-stone-200' : ''}>
-        <div
-          className={`flex items-center justify-between gap-2 py-1.5 px-2 rounded-lg hover:bg-stone-100 text-sm ${
-            q && selfMatch ? 'bg-amber-50' : ''
-          }`}
-        >
+        <div className={`flex items-center justify-between gap-2 py-1.5 px-2 rounded-lg hover:bg-stone-100 text-sm ${q && selfMatch ? 'bg-amber-50' : ''}`}>
           <div className="flex items-center gap-1.5 min-w-0">
             {kids.length > 0 ? (
               <button onClick={() => setOpen((o) => !o)} className="p-0.5 text-stone-400 hover:text-stone-700">
@@ -1135,34 +1511,18 @@ function BigPictureView({ persons, unions, pMap, role, getSpouse, getChildren, o
             )}
             <span className={`w-2 h-2 rounded-full shrink-0 ${person.gender === 'F' ? 'bg-rose-400' : 'bg-sky-400'}`} />
             <span className="font-medium text-stone-900 truncate">{fullName(person)}</span>
-            {sp && (
-              <span className="text-stone-500 truncate">
-                &amp; <span className="text-stone-700">{fullName(sp)}</span>
-              </span>
-            )}
-            {kids.length > 0 && (
-              <span className="text-[11px] px-1.5 py-0.5 rounded bg-stone-200/70 text-stone-600 shrink-0">
-                {kids.length}
-              </span>
-            )}
+            {sp && <span className="text-stone-500 truncate">&amp; <span className="text-stone-700">{fullName(sp)}</span></span>}
+            {kids.length > 0 && <span className="text-[11px] px-1.5 py-0.5 rounded bg-stone-200/70 text-stone-600 shrink-0">{kids.length}</span>}
           </div>
           <div className="flex items-center gap-1 shrink-0">
-            <button onClick={() => onFocus(person.id)} className="text-xs px-2 py-1 rounded bg-teal-50 text-teal-700 hover:bg-teal-100">
-              Focus
+            <button onClick={() => onFocus(person.id)} className="text-xs px-2 py-1 rounded bg-teal-50 text-teal-700 hover:bg-teal-100">Focus</button>
+            <button onClick={() => onEdit(person)} className="text-xs px-2 py-1 rounded border border-stone-200 hover:bg-white">
+              {role === 'admin' ? 'Edit' : 'Suggest'}
             </button>
-            {role === 'admin' && (
-              <button onClick={() => onEdit(person)} className="text-xs px-2 py-1 rounded border border-stone-200 hover:bg-white">
-                Edit
-              </button>
-            )}
           </div>
         </div>
         {open && kids.length > 0 && (
-          <div>
-            {kids.map((k) => (
-              <TreeBranchNode key={k.id} person={k} depth={depth + 1} visited={nextVisited} />
-            ))}
-          </div>
+          <div>{kids.map((k) => <TreeBranchNode key={k.id} person={k} depth={depth + 1} visited={nextVisited} />)}</div>
         )}
       </div>
     );
@@ -1185,22 +1545,12 @@ function BigPictureView({ persons, unions, pMap, role, getSpouse, getChildren, o
             ))}
           </select>
         </div>
-
         <div className="flex-1 min-w-[180px]">
           <label className="block text-[11px] font-semibold text-stone-500 uppercase mb-1">Highlight Name</label>
-          <input
-            value={filterText}
-            onChange={(e) => setFilterText(e.target.value)}
-            placeholder="Filter in tree..."
-            className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm"
-          />
+          <input value={filterText} onChange={(e) => setFilterText(e.target.value)} placeholder="Filter in tree..." className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm" />
         </div>
-
         <div className="flex items-end gap-2 pt-4">
-          <button
-            onClick={() => setExpandAll((e) => !e)}
-            className="px-3 py-2 rounded-xl border border-stone-300 text-xs font-semibold hover:bg-stone-50"
-          >
+          <button onClick={() => setExpandAll((e) => !e)} className="px-3 py-2 rounded-xl border border-stone-300 text-xs font-semibold hover:bg-stone-50">
             {expandAll ? 'Collapse' : 'Expand All'}
           </button>
           <button
@@ -1225,28 +1575,24 @@ function BigPictureView({ persons, unions, pMap, role, getSpouse, getChildren, o
               </div>
               <div className="flex gap-1.5">
                 <button onClick={() => onFocus(person.id)} className="text-xs px-2.5 py-1 rounded bg-teal-50 text-teal-700">Focus</button>
-                {role === 'admin' && (
-                  <button onClick={() => onEdit(person)} className="text-xs px-2.5 py-1 rounded border border-stone-200">Edit</button>
-                )}
+                <button onClick={() => onEdit(person)} className="text-xs px-2.5 py-1 rounded border border-stone-200">
+                  {role === 'admin' ? 'Edit' : 'Suggest'}
+                </button>
               </div>
             </div>
           ))}
         </div>
       ) : (
         <div className="bg-white rounded-2xl p-4 border border-stone-200 overflow-x-auto">
-          {activeRoot ? (
-            <TreeBranchNode person={activeRoot.person} />
-          ) : (
-            <p className="text-sm text-stone-500">No root branches found.</p>
-          )}
+          {activeRoot ? <TreeBranchNode person={activeRoot.person} /> : <p className="text-sm text-stone-500">No root branches found.</p>}
         </div>
       )}
     </div>
   );
 }
 
-// --- Add / Edit Member Modal (with SearchableSelect) ---
-function MemberModal({ modal, persons, personOptions, unionOptions, editorName, setEditorName, onClose, onSave }) {
+// --- Add / Edit / Suggest Modal ---
+function MemberModal({ modal, role, persons, personOptions, unionOptions, editorName, setEditorName, onClose, onSave }) {
   const [form, setForm] = useState(modal.person);
 
   const possibleDup = useMemo(() => {
@@ -1260,7 +1606,16 @@ function MemberModal({ modal, persons, personOptions, unionOptions, editorName, 
     <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4" onClick={onClose}>
       <div className="bg-white rounded-2xl max-w-lg w-full p-6 space-y-4 max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between">
-          <h3 className="font-bold text-lg">{modal.mode === 'edit' ? 'Edit Member' : 'Add Family Member'}</h3>
+          <div>
+            <h3 className="font-bold text-lg">
+              {modal.title || (modal.mode === 'edit' ? 'Edit Member' : 'Add Family Member')}
+            </h3>
+            {role === 'viewer' && (
+              <p className="text-xs text-amber-700 mt-0.5">
+                Will appear in your preview immediately and go public once an Admin approves.
+              </p>
+            )}
+          </div>
           <button onClick={onClose}><X className="w-5 h-5" /></button>
         </div>
 
@@ -1286,17 +1641,19 @@ function MemberModal({ modal, persons, personOptions, unionOptions, editorName, 
         </div>
 
         <div className="space-y-3 text-sm">
-          <div>
-            <label className="block text-xs font-semibold text-stone-500 mb-1">Parents (Union)</label>
-            <SearchableSelect
-              options={unionOptions}
-              value={form.parentUnionId || ''}
-              onChange={(v) => setForm({ ...form, parentUnionId: v || null })}
-              placeholder="Search parents by name..."
-              emptyLabel="— None / Root —"
-              allowEmpty
-            />
-          </div>
+          {!modal.addParentForId && (
+            <div>
+              <label className="block text-xs font-semibold text-stone-500 mb-1">Parents (Union)</label>
+              <SearchableSelect
+                options={unionOptions}
+                value={form.parentUnionId || ''}
+                onChange={(v) => setForm({ ...form, parentUnionId: v || null })}
+                placeholder="Search parents by name..."
+                emptyLabel="— None / Root —"
+                allowEmpty
+              />
+            </div>
+          )}
 
           <div>
             <label className="block text-xs font-semibold text-stone-500 mb-1">Married To (optional)</label>
@@ -1311,7 +1668,9 @@ function MemberModal({ modal, persons, personOptions, unionOptions, editorName, 
           </div>
 
           <div>
-            <label className="block text-xs font-semibold text-stone-500 mb-1">Your Name (for Edit History)</label>
+            <label className="block text-xs font-semibold text-stone-500 mb-1">
+              Your Name {role === 'viewer' ? '(so Admin knows who suggested this)' : '(for Edit History)'}
+            </label>
             <input placeholder="e.g. Tejas" value={editorName} onChange={(e) => setEditorName(e.target.value)} className="w-full px-3 py-2 rounded-xl border" />
           </div>
         </div>
@@ -1321,10 +1680,9 @@ function MemberModal({ modal, persons, personOptions, unionOptions, editorName, 
           onClick={() => onSave(form)}
           className="w-full py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 disabled:opacity-50 text-white font-semibold flex items-center justify-center gap-2"
         >
-          <Check className="w-4 h-4" /> Save Member
+          <Check className="w-4 h-4" /> {role === 'admin' ? 'Save Member' : 'Submit Suggestion'}
         </button>
       </div>
     </div>
   );
 }
-
